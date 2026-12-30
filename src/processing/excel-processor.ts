@@ -78,18 +78,18 @@ export class ExcelProcessor {
     }
   }
 
-  /** 读取工作簿：自动兼容真 xlsx/xls 和 HTML 假 xls */
+  /**
+   * 读取工作簿：自动兼容真 xlsx/xls 和 HTML 假 xls。
+   * 不使用 cellDates：SheetJS 在中国标准时间等时区会把 Excel 日期序列号
+   * 转成本地时间早于零点的 Date（差一天），因此日期列保留原始序列号，
+   * 由 normalizeDate 按 UTC 统一转换。
+   */
   private readWorkbook(filePath: string): XLSX.WorkBook {
     const buf = fs.readFileSync(filePath);
     if (looksLikeHtml(buf)) {
       const html = decodeHtmlBuffer(buf);
-      return XLSX.read(html, { type: 'string', cellDates: true });
+      return XLSX.read(html, { type: 'string' });
     }
-    return XLSX.readFile(filePath, { type: 'file', cellDates: true });
-  }
-
-  /** 读取工作簿（不使用 cellDates）：用于获取原始 Excel 序列号 */
-  private readWorkbookNoCellDates(filePath: string): XLSX.WorkBook {
     return XLSX.readFile(filePath, { type: 'file' });
   }
 
@@ -225,7 +225,8 @@ export class ExcelProcessor {
 
   /** Excel 日期序列号 → yyyy-mm-dd 字符串（用 UTC 避免时区偏移） */
   private excelSerialToDateStr(serial: number): string {
-    const ms = (serial - 25569) * 86400 * 1000;
+    const wholeDays = Math.floor(serial);
+    const ms = (wholeDays - 25569) * 86400 * 1000;
     const d = new Date(ms);
     const y = d.getUTCFullYear();
     const m = String(d.getUTCMonth() + 1).padStart(2, '0');
@@ -264,10 +265,15 @@ export class ExcelProcessor {
         return `${value.slice(0, 4)}-${value.slice(4, 6)}-${value.slice(6, 8)}`;
       }
     } else if (typeof value === 'number') {
-      const valueStr = String(Math.floor(value));
+      if (!Number.isFinite(value)) {
+        return value;
+      }
+      const valueStr = String(Math.trunc(value));
       if (valueStr.length === 8) {
         return `${valueStr.slice(0, 4)}-${valueStr.slice(4, 6)}-${valueStr.slice(6, 8)}`;
       }
+      // 日期列中的其余数字均按 Excel 日期序列号处理
+      return this.excelSerialToDateStr(value);
     }
 
     return value;
@@ -275,7 +281,7 @@ export class ExcelProcessor {
 
   // ========== 处理单个工作表 ==========
 
-  processWorksheet(sheet: XLSX.WorkSheet, pattern: PatternDefinition, rawSheet?: XLSX.WorkSheet): any[][] {
+  processWorksheet(sheet: XLSX.WorkSheet, pattern: PatternDefinition): any[][] {
     const ref = sheet['!ref'];
     if (!ref) return [];
 
@@ -346,18 +352,8 @@ export class ExcelProcessor {
         let value = srcCol - 1 < rowVals.length ? rowVals[srcCol - 1] : null;
 
         if (dstCol === 1) {
-          // 部分商业公司：XLSX cellDates 有时区偏移，需要用原始序列号转日期，避免差1天
-          if ((pattern.name === 'pattern9' || pattern.name === 'pattern11' || pattern.name === 'pattern7' || pattern.name === 'pattern16') && rawSheet) {
-            const rawCell = rawSheet[XLSX.utils.encode_cell({ r: range.s.r + (r - range.s.r), c: srcCol - 1 })];
-            const rawVal = rawCell ? rawCell.v : null;
-            if (typeof rawVal === 'number') {
-              value = this.excelSerialToDateStr(rawVal);
-            } else {
-              value = this.normalizeDate(value);
-            }
-          } else {
-            value = this.normalizeDate(value);
-          }
+          // 日期统一标准化：数字按 Excel 序列号（或 yyyymmdd）转换，字符串截取日期部分
+          value = this.normalizeDate(value);
         } else if (typeof value === 'string') {
           if (pattern.name === 'pattern8' && srcCol === 2) {
             if (value.includes(' ')) value = value.split(' ')[0];
@@ -774,13 +770,7 @@ export class ExcelProcessor {
 
         if (pattern) {
           this.emit({ type: 'processing', message: `识别为格式: ${pattern.name}` });
-          // 部分商业公司：XLSX cellDates 有时区偏移，需单独读取原始序列号
-          let rawSheet: XLSX.WorkSheet | undefined;
-          if (pattern.name === 'pattern9' || pattern.name === 'pattern11' || pattern.name === 'pattern7' || pattern.name === 'pattern16') {
-            const rawWb = this.readWorkbookNoCellDates(filePath);
-            rawSheet = rawWb.Sheets[rawWb.SheetNames[0]];
-          }
-          const data = this.processWorksheet(sheet, pattern, rawSheet);
+          const data = this.processWorksheet(sheet, pattern);
 
           // 校验：已追加行数必须等于统计行数
           if (statRows > 0 && data.length !== statRows) {
