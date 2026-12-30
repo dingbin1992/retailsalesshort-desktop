@@ -3,6 +3,7 @@ import * as path from 'path';
 import * as XLSX from 'xlsx';
 import * as ExcelJS from 'exceljs';
 import * as iconv from 'iconv-lite';
+import JSZip from 'jszip';
 import { PatternDefinition, ProgressEvent, ProcessingResult } from './types';
 
 // ========== HTML 假 xls 兼容 ==========
@@ -128,10 +129,15 @@ export class ExcelProcessor {
 
   // ========== 汇总文件创建 ==========
 
-  async createSummaryFile(): Promise<string> {
+  /** 汇总文件和工作目录备份统一使用前一天日期（yyyy-mm-dd） */
+  private getYesterdayDateStr(): string {
     const yesterday = new Date();
     yesterday.setDate(yesterday.getDate() - 1);
-    const dateStr = `${yesterday.getFullYear()}-${String(yesterday.getMonth() + 1).padStart(2, '0')}-${String(yesterday.getDate()).padStart(2, '0')}`;
+    return `${yesterday.getFullYear()}-${String(yesterday.getMonth() + 1).padStart(2, '0')}-${String(yesterday.getDate()).padStart(2, '0')}`;
+  }
+
+  async createSummaryFile(): Promise<string> {
+    const dateStr = this.getYesterdayDateStr();
     const filename = `湖北区域每日网上下载出库汇总${dateStr}.xlsx`;
     this.summaryFilePath = path.join(this.outputDir, filename);
 
@@ -608,7 +614,42 @@ export class ExcelProcessor {
 
   // ========== 清理工作目录 ==========
 
-  async cleanupWorkDir(): Promise<void> {
+  /** 将待删除的 Excel 文件打包备份到工作目录，返回压缩包路径 */
+  private async backupExcelFiles(excelFiles: string[]): Promise<string> {
+    const zip = new JSZip();
+    for (const filePath of excelFiles) {
+      const content = await fs.promises.readFile(filePath);
+      zip.file(path.basename(filePath), content);
+    }
+
+    const baseName = `${this.yearMonth}流向汇总${this.getYesterdayDateStr()}`;
+    let zipPath = path.join(this.workDir, `${baseName}.zip`);
+    let seq = 1;
+    while (fs.existsSync(zipPath)) {
+      zipPath = path.join(this.workDir, `${baseName}(${seq}).zip`);
+      seq++;
+    }
+
+    const data = await zip.generateAsync({
+      type: 'nodebuffer',
+      compression: 'DEFLATE',
+      compressionOptions: { level: 6 },
+    });
+
+    // 先写临时文件再改名，避免写入中断时留下同名的损坏压缩包
+    const tempPath = `${zipPath}.tmp`;
+    try {
+      await fs.promises.writeFile(tempPath, data);
+      await fs.promises.rename(tempPath, zipPath);
+    } catch (e) {
+      try { await fs.promises.unlink(tempPath); } catch (_) { /* 忽略临时文件清理失败 */ }
+      throw e;
+    }
+    return zipPath;
+  }
+
+  /** 备份并清理工作目录；压缩备份和全部删除都成功时返回 true */
+  async cleanupWorkDir(): Promise<boolean> {
     const excelFiles: string[] = [];
     if (fs.existsSync(this.workDir)) {
       for (const ext of ['.xls', '.xlsx']) {
@@ -621,21 +662,54 @@ export class ExcelProcessor {
 
     if (excelFiles.length === 0) {
       this.emit({ type: 'cleaning', message: '工作目录中没有需要清理的Excel文件' });
-      return;
+      return true;
     }
 
+    this.emit({ type: 'cleaning', message: `正在压缩备份工作目录中的Excel文件（共 ${excelFiles.length} 个）...` });
+
+    let backupPath: string;
+    try {
+      backupPath = await this.backupExcelFiles(excelFiles);
+    } catch (e: any) {
+      const errMsg = `压缩备份工作目录失败，已取消删除Excel文件，本轮不生成汇总文件: ${e.message}`;
+      this.errors.push(errMsg);
+      this.emit({ type: 'error', message: errMsg });
+      return false;
+    }
+
+    this.emit({ type: 'cleaning', message: `备份压缩包已生成: ${backupPath}` });
     this.emit({ type: 'cleaning', message: `正在清理工作目录，共 ${excelFiles.length} 个文件...` });
 
+    let failedCount = 0;
     for (const filePath of excelFiles) {
       try {
         fs.unlinkSync(filePath);
         this.emit({ type: 'cleaning', message: `已删除: ${path.basename(filePath)}` });
       } catch (e: any) {
-        this.emit({ type: 'error', message: `删除文件失败: ${path.basename(filePath)} - ${e.message}` });
+        failedCount++;
+        const errMsg = `删除文件失败: ${path.basename(filePath)} - ${e.message}`;
+        this.errors.push(errMsg);
+        this.emit({ type: 'error', message: errMsg });
       }
     }
 
+    if (failedCount > 0) {
+      this.emit({ type: 'error', message: `工作目录清理未完成（${failedCount} 个文件删除失败），本轮不生成汇总文件` });
+      return false;
+    }
+
     this.emit({ type: 'cleaning', message: '工作目录清理完成' });
+    return true;
+  }
+
+  /** 删除本轮尚未完成/失败的汇总文件 */
+  private removeSummaryFile(reason: string): void {
+    if (!this.summaryFilePath) return;
+    try {
+      fs.unlinkSync(this.summaryFilePath);
+      this.emit({ type: 'cleaning', message: `${reason}: ${path.basename(this.summaryFilePath)}` });
+    } catch (_) { /* 忽略删除失败 */ }
+    this.summaryFilePath = '';
   }
 
   // ========== 主处理流程 ==========
@@ -813,34 +887,45 @@ export class ExcelProcessor {
       this.emit({ type: 'processing', message: `处理率: ${rate}%` });
     }
 
-    // 仅全部处理成功时保存汇总文件并格式化日期
+    // 只有在文件识别成功、压缩备份成功且删除成功后才生成汇总文件
     const allSuccess = this.errors.length === 0 && this.unmatchedFiles.length === 0;
+    let targetWritten = false;
 
     if (allSuccess) {
-      if (this.allData.length > 0) {
-        await this.saveSummaryFile();
-        await this.formatSummaryDates();
-      }
-      // 步骤6.2+6.3：写入目标文件（汇总数据 + 公式）
-      if (this.allData.length > 0) {
-        try {
-          await this.writeToTargetTable();
-        } catch (e: any) {
-          this.errors.push(`写入目标文件失败: ${e.message}`);
-          this.emit({ type: 'error', message: `写入目标文件失败: ${e.message}` });
+      // 先备份并删除工作目录中的Excel文件，确认压缩和删除都成功后才输出汇总
+      const cleanupSuccess = await this.cleanupWorkDir();
+
+      if (!cleanupSuccess) {
+        this.removeSummaryFile('压缩或删除未成功，已删除本轮汇总文件');
+        this.emit({ type: 'cleaning', message: '压缩或删除未成功，本轮不输出汇总文件和目标文件' });
+      } else {
+        let summarySaved = true;
+        if (this.allData.length > 0) {
+          try {
+            await this.saveSummaryFile();
+            await this.formatSummaryDates();
+          } catch (e: any) {
+            summarySaved = false;
+            const errMsg = `生成汇总文件失败: ${e.message}`;
+            this.errors.push(errMsg);
+            this.emit({ type: 'error', message: errMsg });
+            this.removeSummaryFile('生成汇总文件失败，已删除本轮汇总文件');
+          }
+        }
+        // 步骤6.2+6.3：写入目标文件（汇总数据 + 公式）
+        if (summarySaved && this.allData.length > 0) {
+          try {
+            await this.writeToTargetTable();
+            targetWritten = true;
+          } catch (e: any) {
+            this.errors.push(`写入目标文件失败: ${e.message}`);
+            this.emit({ type: 'error', message: `写入目标文件失败: ${e.message}` });
+          }
         }
       }
-      // 成功时清理工作目录
-      await this.cleanupWorkDir();
     } else {
       // 处理失败，删除汇总文件
-      if (this.summaryFilePath) {
-        try {
-          fs.unlinkSync(this.summaryFilePath);
-          this.emit({ type: 'cleaning', message: `处理未完全成功，已删除汇总文件: ${path.basename(this.summaryFilePath)}` });
-        } catch (_) { /* 忽略删除失败 */ }
-        this.summaryFilePath = '';
-      }
+      this.removeSummaryFile('处理未完全成功，已删除汇总文件');
       const reasons: string[] = [];
       if (this.errors.length > 0) reasons.push(`${this.errors.length} 个错误`);
       if (this.unmatchedFiles.length > 0) reasons.push(`${this.unmatchedFiles.length} 个文件未匹配到格式`);
@@ -849,7 +934,7 @@ export class ExcelProcessor {
 
     this.emit({ type: 'complete', message: '流向整理完成！' });
 
-    const finalTargetPath = this.allData.length > 0 ? this.buildTargetTablePath() : '';
+    const finalTargetPath = targetWritten ? this.buildTargetTablePath() : '';
 
     return {
       success: this.errors.length === 0 && this.unmatchedFiles.length === 0,
